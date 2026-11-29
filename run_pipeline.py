@@ -436,7 +436,8 @@ EXPORT_SUMMARY = re.compile(r"\[(\w+)\] (?:wrote (\d+), skipped (\d+) existing, 
                             r"|nothing to export \((\d+) already present\))")
 EXPORT_FAILURES = re.compile(r"^(\d+) failures:")
 MOUNTED = re.compile(r"^Mounted (\d+) files")
-PHASES = {"write": ("packages", "writing json"), "load": ("packages", "reading packages"),
+PHASES = {"write": ("packages", "writing json"), "decompile": ("packages", "decompiling Blueprints"),
+          "load": ("packages", "reading packages"),
           "export": ("objects", "converting")}
 
 
@@ -463,7 +464,8 @@ def step_export(args, report, logs):
     DISPLAY.set_bar(0, len(EXPORT_KINDS), "kinds", eta=False)  # kinds take very different times
     for index, kind in enumerate(EXPORT_KINDS):
         command = [PYTHON, "export_characters_from_pak.py", "export", "--steps", kind, "--no-check",
-                   "--progress", "--pak", args.resolved_pak, "--usmap", args.usmap or exporter.default_usmap()]
+                   "--progress", "--include-stages", "--pak", args.resolved_pak,
+                   "--usmap", args.usmap or exporter.default_usmap()]
         for character in args.character:
             command += ["--character", character]
         if not args.keep_existing:

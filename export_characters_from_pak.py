@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Batch-export Rivals 2 character data from the game's .pak, no FModel clicking.
+"""Batch-export Rivals 2 character and optional stage data from the game's .pak.
 
 Three commands:
 
@@ -14,6 +14,8 @@ Three commands:
              meshes    Skins/Default/**/SK_* (character + article meshes) -> .glb (+ materials/textures)
              textures  every texture in the character folders plus
                        Shared/ and DefaultMasks/ -> .png (curve atlases .hdr)
+           --include-stages decompiles Blueprints beneath
+           Rivals2/Content/Maps/GameplayLevels/ to pseudo-C++ .cpp files.
            Only the default skin is exported: packages under any other
            Skins/<Name>/ folder are skipped (--all-skins to include them).
            Existing files are skipped unless --overwrite, so FModel exports
@@ -82,7 +84,7 @@ CUE4PARSE_URL = "https://github.com/FabianFG/CUE4Parse.git"
 # Commit the exporter was written against (2026-11-23). Newer commits may
 # change CUE4Parse's API; pass --ref to try one.
 CUE4PARSE_REF = "5bc69da12e83de97d811962a69f90ce3c5904737"
-STEPS = ("json", "anims", "meshes", "textures")
+STEPS = ("json", "anims", "meshes", "textures", "code")
 
 
 def run(command, **kwargs):
@@ -373,6 +375,8 @@ def cmd_export(args):
                "--game", args.game, "--out", args.out.resolve(), "--steps", ",".join(args.steps)]
     for character in args.character:
         command += ["--character", character]
+    if args.include_stages:
+        command.append("--include-stages")
     for key in args.aes:
         command += ["--aes", key]
     if args.overwrite:
@@ -529,8 +533,10 @@ def main():
                         help="output root; files land in OUT/Rivals2/Content/Characters/... (default: project root)")
     export.add_argument("--character", action="append", default=[],
                         help="only this character folder, e.g. Loxodont (repeatable; default: all)")
+    export.add_argument("--include-stages", action="store_true",
+                        help="also decompile GameplayLevels Blueprints to pseudo-C++ .cpp files")
     export.add_argument("--steps", type=lambda s: [x.strip() for x in s.split(",") if x.strip()],
-                        default=list(STEPS), help="comma list of json,anims,meshes,textures (default: all)")
+                        default=list(STEPS), help="comma list of json,anims,meshes,textures,code (default: all)")
     export.add_argument("--aes", action="append", default=[], help="AES key in hex if the pak is encrypted (repeatable)")
     export.add_argument("--overwrite", action="store_true", help="replace existing files instead of skipping them")
     export.add_argument("--all-skins", action="store_true",

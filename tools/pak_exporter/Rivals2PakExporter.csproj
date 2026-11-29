@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Batch exporter for Rivals 2 character data, built on CUE4Parse (the
+    library FModel uses). Build it with:
+        python export_characters_from_pak.py setup
+    which clones CUE4Parse into tools/vendor/CUE4Parse (pinned commit) and
+    publishes this project to tools/pak_exporter/bin/.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>Rivals2PakExporter</AssemblyName>
+    <RootNamespace>Rivals2PakExporter</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <!-- Override with -p:CUE4ParseDir=... to build against another checkout. -->
+    <CUE4ParseDir Condition="'$(CUE4ParseDir)' == ''">$(MSBuildThisFileDirectory)../vendor/CUE4Parse</CUE4ParseDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Newtonsoft.Json and Serilog come transitively from CUE4Parse. -->
+    <ProjectReference Include="$(CUE4ParseDir)/CUE4Parse/CUE4Parse.csproj" />
+    <ProjectReference Include="$(CUE4ParseDir)/CUE4Parse-Conversion/CUE4Parse-Conversion.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      Texture/PNG encoding goes through SkiaSharp. CUE4Parse-Conversion only
+      brings the Windows/macOS native libraries; without this package every
+      texture on Linux fails with "The type initializer for
+      'SkiaSharp.SKImageInfo' threw an exception" and meshes export without
+      their textures. Keep the version equal to SkiaSharp's in
+      tools/vendor/CUE4Parse/Directory.Packages.props.
+    -->
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="2.88.9" />
+  </ItemGroup>
+
+</Project>

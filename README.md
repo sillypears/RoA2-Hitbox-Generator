@@ -271,7 +271,7 @@ python make_attack_gif.py Rivals2/HitboxFrames/Loxodont/ATT_Lox_Bair_Grounded --
 
 ## Full pipeline: new pak to frames, with a timed report
 
-`run_pipeline.py` runs every step after a game update, from exporting the pak to rendering every character, and records how long each step took. It's plain Python, so it works the same from fish, bash or Windows, and it always runs the project scripts with the `.venv` interpreter.
+`run_pipeline.py` runs every step after a game update, from exporting the pak to rendering every character, and records how long each step took. Its export step also decompiles stage Blueprints under `Rivals2/Content/Maps/GameplayLevels/` to FModel-style pseudo-C++ `.cpp` files, including the stage data used to inspect blast zones. Direct exporter use can opt in with `--include-stages`. It's plain Python, so it works the same from fish, bash or Windows, and it always runs the project scripts with the `.venv` interpreter.
 
 ```bash
 python run_pipeline.py                                   # export + check + render, all characters
@@ -301,7 +301,7 @@ The steps, in order (`--steps` picks a comma list; the default is `usmap,export,
 |---|---|
 | `setup` | `export_characters_from_pak.py setup`. Added automatically if the exporter isn't built yet, or if `tools/pak_exporter/Program.cs` or its `.csproj` changed since the last build. List it yourself to force a rebuild. |
 | `usmap` | `export_characters_from_pak.py usmap`: if this Steam build has no `Rivals2-build<build>.usmap` yet, generate one from the game's executable. Skipped if `usmapgen` isn't built or `--usmap` is given. |
-| `export` | `export_characters_from_pak.py export` once per kind (`json`, `anims`, `meshes`, `textures`), so each one is timed separately. Existing files are **replaced**, because the point is to pick up the update. `--keep-existing` only fills in missing files. |
+| `export` | `export_characters_from_pak.py export` once per kind (`json`, `anims`, `meshes`, `textures`, `code`), so each one is timed separately. The `code` kind decompiles gameplay-level Blueprints to `.cpp`. Existing files are **replaced**, because the point is to pick up the update. `--keep-existing` only fills in missing files. |
 | `check` | `export_characters_from_pak.py check`, the per-character input report |
 | `render` | `rivals2_move_boxes.py --character <C> --skin-textures --changed-only` for each character with attacks and a skeleton. Only moves whose inputs changed since their last render are re-rendered (see [Re-rendering only what changed](#re-rendering-only-what-changed)). The textured default skin is drawn under the boxes; `--no-skin-textures` renders boxes only. |
 | `gifs` | `make_attack_gif.py` for every rendered move folder (add with `--gifs` or `--steps ...,gifs`) |
@@ -423,7 +423,7 @@ The exporter reads the pak straight from the game install, so it runs against th
 
 Only the default skin is exported. Packages under any other `Skins/<Name>/` folder (Hockey, Lovers, Holiday, ...) are skipped by every step, because the renderer only uses `Skins/Default`. Pass `--all-skins` to include them.
 
-The export steps (`--steps`, default all four):
+The export steps (`--steps`, default all five):
 
 | Step | Exports | Used for |
 |---|---|---|
@@ -431,8 +431,11 @@ The export steps (`--steps`, default all four):
 | `anims` | Every `AN_*` animation as UEFormat `.ueanim`: the character's (`Animation/`) and its articles' (e.g. `Skins/Default/ChainHand/`) | Animated poses |
 | `meshes` | Every default-skin skeletal mesh (`Skins/Default/**/SK_*`): the character's `SK_*_Default` and article meshes such as Galvan's claw chain, as `.glb` with materials and textures | `--show-character` / `--skin-textures` |
 | `textures` | Every texture in each character folder (all skins, UI art) plus the shared `Shared/` and `DefaultMasks/` folders, as `.png` (curve atlases as `.hdr`) | `--skin-textures` color masks, normal maps, shared eye/mask textures, portraits |
+| `code` | With `--include-stages`, decompiled Blueprint classes beneath `Maps/GameplayLevels/` as pseudo-C++ `.cpp` files | Inspect stage Blueprint logic, including blast-zone values |
 
 Flags for `export`: `--game-dir`/`--pak` choose the game files (see below); `--usmap` overrides the mappings file in the project root. `--game` sets CUE4Parse's engine version (default `GAME_UE5_8`). `--out DIR` writes somewhere other than the project root, which is useful for comparing against FModel. `--aes HEX` supplies a key if the pak is ever encrypted. `--verbose` logs every file.
+
+To include stage Blueprint decompilation in a direct exporter run, add `--include-stages` (for example, `python export_characters_from_pak.py export --include-stages`). The pipeline enables this automatically. It writes pseudo-C++ files beneath `Rivals2/Content/Maps/GameplayLevels/`, next to the source package paths, such as `AetherianForest/Stage_AetherianForest.cpp`. These are decompiled Blueprint logic, not original game source code.
 
 For `setup`: `--ref COMMIT` builds against a different CUE4Parse commit. By default `setup` also builds CUE4Parse's C++ helpers, which needs `cmake` and a C++ compiler (gcc/clang on Linux, Visual Studio's C++ tools on Windows). Rivals 2 requires them: many of its animations are compressed with the ACL codec, which only the helpers can decode. `setup` warns if the helper library didn't build. `--no-natives` skips them, which is fine only for JSON/texture/mesh exports. ACL animations also need the plugin mount point `/ACLPlugin/` resolved, because their `BoneCompressionSettings` is `/ACLPlugin/ACLAnimBoneCompressionSettings`. The exporter maps plugin mount points after mounting, as FModel does (`export --verbose` lists them). Builds from before that fix fail those animations with `Unsupported compressed data type` even with the helpers present: Absa had 4 of 37 attack animations, and Galvan, Gouie, La Reina and Slade were mostly missing. With the fix, Absa exports 185 of 185. Re-run `setup` to get it.
 
