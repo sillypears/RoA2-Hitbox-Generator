@@ -27,6 +27,9 @@ FModel settings and package export behavior are described in the [official FMode
 
 ## 2. Export the required data
 
+** Most if this is outdated as the `run_pipeline.py` script handles setting up the environment, configuring it, and then extracting the required files. Leaving the manual steps I took originally for the legacy. **
+
+
 Export the `Content/Characters` packages while preserving their directory structure. The scripts expect the files to end up beneath this project's `Rivals2/Content/Characters/` directory.
 
 ### Properties as JSON
