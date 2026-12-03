@@ -20,6 +20,7 @@ import ctypes
 import ctypes.util
 import functools
 import hashlib
+import io
 import json
 import math
 import re
@@ -423,6 +424,7 @@ class GLBCharacter:
         self.inverse_bind = self.accessor(skins[0]["inverseBindMatrices"]).reshape(-1, 4, 4).transpose(0, 2, 1)
         self.primitives = []
         self.skin_textures = skin_textures
+        self.baked_by_material = {}  # material index -> baked RGB texture (attack GLBs)
         for mesh in document.get("meshes", []):
             for primitive in mesh.get("primitives", []):
                 attributes = primitive["attributes"]
@@ -443,6 +445,8 @@ class GLBCharacter:
                           (175, 125, 90), (90, 70, 55), (140, 100, 72), (205, 165, 125))
                 color = colors[material % len(colors)]
                 baked_texture = self.bake_palette_texture(material_name) if skin_textures else None
+                if baked_texture is not None:
+                    self.baked_by_material[material] = baked_texture
                 normal_texture = self.load_normal_texture(material_name) if skin_textures else None
                 if skin_textures and uv is None:
                     raise ValueError(f"{material_name} has no TEXCOORD_0 UV channel")
@@ -843,9 +847,28 @@ def hurt_shapes(bones, indices, states=None):
     return shapes
 
 
+def attack_export(data):
+    """The ATT_ export in an exported attack JSON, or None. Other JSON in an
+    Attacks folder (e.g. another tool's ATT_*_meta.json, a dict) isn't one."""
+    if not isinstance(data, list):
+        return None
+    return next((e for e in data if isinstance(e, dict) and str(e.get("Type", "")).startswith("ATT_")), None)
+
+
+def attack_files(folder):
+    """ATT_*.json files in an Attacks folder that really hold an attack."""
+    found = []
+    for path in sorted(Path(folder).glob("ATT_*.json")):
+        try:
+            if attack_export(json.loads(path.read_text(encoding="utf-8"))) is not None:
+                found.append(path)
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def load_attack(path):
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return next((entry for entry in data if entry.get("Type", "").startswith("ATT_")), None)
+    return attack_export(json.loads(path.read_text(encoding="utf-8")))
 
 
 def animation_basename(ref):
@@ -1380,6 +1403,7 @@ def article_mesh(object_path, character_dir, skin_textures):
 # (e.g. Absa's cloud is placed when special is released). Added as needed;
 # see the file's own notes.
 ARTICLE_RULES = ROOT / "article_rules.json"
+
 # At most this many frames are rendered past the move's end while an article
 # still has an active (non-Detect) hitbox; the character holds its last pose.
 ARTICLE_EXTRA_FRAMES = int(setting("articles.extra_frames", 10))
@@ -1756,7 +1780,7 @@ def move_frames(attack, animation_path, ref_local, parents, indices, character_m
         sweep_hitboxes(hits, i, last_hit_centers)
         skeleton_lines = [{"a": world_pose[parent][0], "b": world_pose[index][0]}
                           for index, parent in enumerate(parents) if parent >= 0]
-        frame_data = {"index": i + 1, "game_frame_zero_based": i,
+        frame_data = {"local_pose": local_pose, "index": i + 1, "game_frame_zero_based": i,
                        "animation_frame": animation_frame,
                        "pose_source": pose_source, "window": window_names[i],
                        "skeleton": skeleton_lines,
@@ -2101,6 +2125,315 @@ def render_frame(image_path, move_name, frame, camera, show_skeleton=True, show_
     image.close()
 
 
+# ---------------------------------------------------------------------------
+# Attack GLBs: one ATT_<Char>_<Move>.glb per attack asset with the default
+# skin, one animation per variant (Grounded/Aerial), and every hitbox and
+# hurtbox as an animated translucent shape, timed like the PNGs (60 fps).
+# ---------------------------------------------------------------------------
+def ue_local_to_gltf(t, q, sc):
+    """An Unreal bone-local transform as glTF (translation, rotation, scale).
+    Same axis mapping as GLBCharacter.ue_world_to_gltf: GLB = UE (X, Z, Y) in
+    meters, a reflection, so rotations are conjugated by the basis."""
+    x, y, z, w = q
+    r = np.array([[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+                  [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+                  [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]])
+    m = UE_TO_GLTF_BASIS @ r @ UE_TO_GLTF_BASIS.T
+    return ([t[0] * .01, t[2] * .01, t[1] * .01], matrix_quat(m), [sc[0], sc[2], sc[1]])
+
+
+def matrix_quat(m):
+    """Rotation matrix -> (x, y, z, w) quaternion."""
+    trace = m[0, 0] + m[1, 1] + m[2, 2]
+    if trace > 0:
+        s = math.sqrt(trace + 1.0) * 2
+        q = ((m[2, 1] - m[1, 2]) / s, (m[0, 2] - m[2, 0]) / s, (m[1, 0] - m[0, 1]) / s, .25 * s)
+    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+        s = math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2
+        q = (.25 * s, (m[0, 1] + m[1, 0]) / s, (m[0, 2] + m[2, 0]) / s, (m[2, 1] - m[1, 2]) / s)
+    elif m[1, 1] > m[2, 2]:
+        s = math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2
+        q = ((m[0, 1] + m[1, 0]) / s, .25 * s, (m[1, 2] + m[2, 1]) / s, (m[0, 2] - m[2, 0]) / s)
+    else:
+        s = math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2
+        q = ((m[0, 2] + m[2, 0]) / s, (m[1, 2] + m[2, 1]) / s, .25 * s, (m[1, 0] - m[0, 1]) / s)
+    length = math.sqrt(sum(v * v for v in q)) or 1.0
+    return [float(v / length) for v in q]
+
+
+def ue_point_to_gltf(p):
+    return [p[0] * .01, p[2] * .01, p[1] * .01]
+
+
+def _unit_sphere(segments=16, rings=10):
+    positions, indices = [], []
+    for ring in range(rings + 1):
+        phi = math.pi * ring / rings
+        for seg in range(segments + 1):
+            theta = 2 * math.pi * seg / segments
+            positions.append((math.sin(phi) * math.cos(theta), math.cos(phi), math.sin(phi) * math.sin(theta)))
+    for ring in range(rings):
+        for seg in range(segments):
+            a = ring * (segments + 1) + seg
+            b = a + segments + 1
+            indices += [a, a + 1, b, a + 1, b + 1, b]
+    pos = np.array(positions, dtype=np.float32)
+    return pos, pos.copy(), np.array(indices, dtype=np.uint16)
+
+
+def _unit_cylinder(segments=16):
+    """Radius 1, from y = -1 to y = 1, open ends (sphere caps close it)."""
+    positions, normals, indices = [], [], []
+    for seg in range(segments + 1):
+        theta = 2 * math.pi * seg / segments
+        x, z = math.cos(theta), math.sin(theta)
+        positions += [(x, -1.0, z), (x, 1.0, z)]
+        normals += [(x, 0.0, z), (x, 0.0, z)]
+    for seg in range(segments):
+        a = seg * 2
+        indices += [a, a + 2, a + 1, a + 1, a + 2, a + 3]
+    return (np.array(positions, dtype=np.float32), np.array(normals, dtype=np.float32),
+            np.array(indices, dtype=np.uint16))
+
+
+def _quat_y_to(direction):
+    """Rotation taking +Y onto direction (unit)."""
+    dx, dy, dz = direction
+    if dy < -0.999999:
+        return [1.0, 0.0, 0.0, 0.0]
+    q = [dz, 0.0, -dx, 1.0 + dy]  # cross((0,1,0), d), 1 + dot
+    length = math.sqrt(sum(v * v for v in q))
+    return [v / length for v in q]
+
+
+class _GlbBuilder:
+    """Appends binary data and accessors to a glTF document."""
+
+    def __init__(self, doc, binary):
+        self.doc, self.chunks, self.length = doc, [binary], len(binary)
+
+    def view(self, data, target=None):
+        pad = (-self.length) % 4
+        if pad:
+            self.chunks.append(b"\0" * pad)
+            self.length += pad
+        view = {"buffer": 0, "byteOffset": self.length, "byteLength": len(data)}
+        if target:
+            view["target"] = target
+        self.doc.setdefault("bufferViews", []).append(view)
+        self.chunks.append(data)
+        self.length += len(data)
+        return len(self.doc["bufferViews"]) - 1
+
+    def accessor(self, array, kind, target=None, minmax=False):
+        array = np.ascontiguousarray(array)
+        component = {np.dtype(np.float32): 5126, np.dtype(np.uint16): 5123, np.dtype(np.uint32): 5125}[array.dtype]
+        accessor = {"bufferView": self.view(array.tobytes(), target), "componentType": component,
+                    "count": int(array.shape[0]), "type": kind}
+        if minmax:
+            flat = array.reshape(array.shape[0], -1)
+            accessor["min"] = [float(v) for v in flat.min(axis=0)]
+            accessor["max"] = [float(v) for v in flat.max(axis=0)]
+        self.doc.setdefault("accessors", []).append(accessor)
+        return len(self.doc["accessors"]) - 1
+
+    def binary(self):
+        data = b"".join(self.chunks)
+        return data + b"\0" * ((-len(data)) % 4)
+
+
+def _compact_glb(doc, binary):
+    """Drop buffer views nothing references any more (replaced textures)."""
+    used = {a["bufferView"] for a in doc.get("accessors", []) if "bufferView" in a}
+    used |= {i["bufferView"] for i in doc.get("images", []) if "bufferView" in i}
+    remap, chunks, length = {}, [], 0
+    for index, view in enumerate(doc.get("bufferViews", [])):
+        if index not in used:
+            continue
+        pad = (-length) % 4
+        chunks.append(b"\0" * pad)
+        length += pad
+        start = view.get("byteOffset", 0)
+        chunks.append(binary[start:start + view["byteLength"]])
+        remap[index] = len(remap)
+        view = dict(view, byteOffset=length)
+        doc.setdefault("_views", []).append(view)
+        length += view["byteLength"]
+    doc["bufferViews"] = doc.pop("_views", [])
+    for item in (*doc.get("accessors", []), *doc.get("images", [])):
+        if "bufferView" in item:
+            item["bufferView"] = remap[item["bufferView"]]
+    data = b"".join(chunks)
+    return data + b"\0" * ((-len(data)) % 4)
+
+
+def write_attack_glb(path, character_mesh, indices, variants, extras=None):
+    """Write one attack's GLB. variants: [(variant name, frames from
+    move_frames)]. Frames need "local_pose" (the character mesh was loaded)."""
+    doc = json.loads(json.dumps(character_mesh.doc))
+    used_textures = set()
+    # Base colors: the renderer's baked skin colors instead of the exported
+    # color-region masks (which are palette codes, not colors).
+    images, textures, samplers = doc.setdefault("images", []), doc.setdefault("textures", []), doc.setdefault("samplers", [])
+    samplers.append({"magFilter": 9728, "minFilter": 9728})  # nearest: flat color regions
+    sampler = len(samplers) - 1
+    extra_images = []
+    for material_index, baked in character_mesh.baked_by_material.items():
+        material = doc["materials"][material_index]
+        pbr = material.setdefault("pbrMetallicRoughness", {})
+        pbr.update(metallicFactor=0.0, roughnessFactor=1.0)
+        material["alphaMode"] = "OPAQUE"
+        material.pop("alphaCutoff", None)
+        if baked.shape[:2] == (1, 1):
+            pbr.pop("baseColorTexture", None)
+            pbr["baseColorFactor"] = [float(c) / 255 for c in baked[0, 0]] + [1.0]
+            continue
+        buffer = io.BytesIO()
+        Image.fromarray(baked).save(buffer, "PNG", optimize=True)
+        extra_images.append((material_index, buffer.getvalue()))
+    if "normalTexture" in json.dumps(doc["materials"]):
+        used_textures |= {m["normalTexture"]["index"] for m in doc["materials"] if "normalTexture" in m}
+    # Keep only textures still in use (normal maps), renumbered.
+    keep = sorted(used_textures)
+    texture_map = {old: new for new, old in enumerate(keep)}
+    image_ids = sorted({textures[i]["source"] for i in keep})
+    image_map = {old: new for new, old in enumerate(image_ids)}
+    doc["images"] = [images[i] for i in image_ids]
+    doc["textures"] = [dict(textures[i], source=image_map[textures[i]["source"]]) for i in keep]
+    for material in doc["materials"]:
+        if "normalTexture" in material:
+            material["normalTexture"]["index"] = texture_map[material["normalTexture"]["index"]]
+        pbr = material.get("pbrMetallicRoughness", {})
+        if "baseColorTexture" in pbr and pbr["baseColorTexture"]["index"] not in texture_map:
+            pbr.pop("baseColorTexture")
+    binary = _compact_glb(doc, character_mesh.binary)
+    build = _GlbBuilder(doc, binary)
+    for material_index, png in extra_images:
+        doc["images"].append({"name": doc["materials"][material_index].get("name", "") + "_Baked",
+                              "bufferView": build.view(png), "mimeType": "image/png"})
+        doc["textures"].append({"source": len(doc["images"]) - 1, "sampler": sampler})
+        doc["materials"][material_index]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": len(doc["textures"]) - 1}
+
+    # Box shapes: one sphere and one open cylinder, shared by every box.
+    meshes = doc["meshes"]
+    shape_meshes = {}
+    for name, (pos, nrm, idx) in (("sphere", _unit_sphere()), ("cylinder", _unit_cylinder())):
+        shape_meshes[name] = (build.accessor(pos, "VEC3", 34962, minmax=True),
+                              build.accessor(nrm, "VEC3", 34962), build.accessor(idx, "SCALAR", 34963))
+    color_meshes = {}
+
+    def mesh_for(shape, rgb, alpha):
+        key = (shape, rgb, alpha)
+        if key not in color_meshes:
+            doc["materials"].append({"name": f"Box {rgb} a{alpha}", "alphaMode": "BLEND", "doubleSided": True,
+                                     "pbrMetallicRoughness": {"baseColorFactor": [c / 255 for c in rgb] + [alpha / 255],
+                                                              "metallicFactor": 0.0, "roughnessFactor": 1.0},
+                                     "extensions": {"KHR_materials_unlit": {}}})
+            pos, nrm, idx = shape_meshes[shape]
+            meshes.append({"name": f"{shape} {rgb}", "primitives": [
+                {"attributes": {"POSITION": pos, "NORMAL": nrm}, "indices": idx,
+                 "material": len(doc["materials"]) - 1}]})
+            color_meshes[key] = len(meshes) - 1
+        return color_meshes[key]
+
+    doc.setdefault("extensionsUsed", [])
+    if "KHR_materials_unlit" not in doc["extensionsUsed"]:
+        doc["extensionsUsed"].append("KHR_materials_unlit")
+    scene = doc["scenes"][doc.get("scene", 0)]["nodes"]
+    joint_nodes = {doc["nodes"][n].get("name"): n for n in doc["skins"][0]["joints"]}
+    animations = doc.setdefault("animations", [])
+
+    for variant, frames in variants:
+        count = len(frames)
+        times = np.arange(count, dtype=np.float32) / FPS
+        time_accessor = build.accessor(times.reshape(-1, 1), "SCALAR", minmax=True)
+        channels, samplers_out = [], []
+
+        def add_channel(node, path_name, values, interpolation, kind):
+            samplers_out.append({"input": time_accessor, "output": build.accessor(
+                np.asarray(values, dtype=np.float32), kind), "interpolation": interpolation})
+            channels.append({"sampler": len(samplers_out) - 1, "target": {"node": node, "path": path_name}})
+
+        # Skeleton: every joint's local transform per frame.
+        for joint_name, node in joint_nodes.items():
+            bone = indices.get(joint_name)
+            if bone is None:
+                continue
+            converted = [ue_local_to_gltf(*frame["local_pose"][bone]) for frame in frames]
+            add_channel(node, "translation", [c[0] for c in converted], "LINEAR", "VEC3")
+            rotations = [c[1] for c in converted]
+            for k in range(1, len(rotations)):  # shortest path between keys
+                if sum(a * b for a, b in zip(rotations[k - 1], rotations[k])) < 0:
+                    rotations[k] = [-v for v in rotations[k]]
+            add_channel(node, "rotation", rotations, "LINEAR", "VEC4")
+            add_channel(node, "scale", [c[2] for c in converted], "LINEAR", "VEC3")
+
+        # Boxes: one group of three nodes (end spheres + cylinder) per box
+        # identity and color, shown (scale) only on frames it's active.
+        tracks = {}
+        for i, frame in enumerate(frames):
+            for box in frame["boxes"]:
+                if box.get("kind") == "hit":
+                    rgb, alpha = hitbox_color(box), HITBOX_FILL_ALPHA
+                elif box.get("kind") == "hurt" and box_drawn(box):
+                    rgb, alpha = hurtbox_color(box), HURTBOX_FILL_ALPHA
+                else:
+                    continue
+                label = box.get("name") or box.get("hurtbox") or "box"
+                if box.get("article"):
+                    label = f"{box['article']} {box.get('article_spawn', 0)}: {label}"
+                key = (box["kind"], label, tuple(rgb), alpha)
+                tracks.setdefault(key, {})[i] = box
+        for (kind, label, rgb, alpha), by_frame in tracks.items():
+            prefix = f"{variant} {'Hitbox' if kind == 'hit' else 'Hurtbox'} {label}"
+            nodes = {}
+            for part, shape in (("A", "sphere"), ("B", "sphere"), ("body", "cylinder")):
+                doc["nodes"].append({"name": f"{prefix} [{part}]", "mesh": mesh_for(shape, rgb, alpha),
+                                     "scale": [0.0, 0.0, 0.0]})
+                nodes[part] = len(doc["nodes"]) - 1
+                scene.append(nodes[part])
+            keys = {part: {"t": [], "r": [], "s": []} for part in nodes}
+            last = [0.0, 0.0, 0.0]
+            for i in range(count):
+                box = by_frame.get(i)
+                if box is None:
+                    for part in nodes:
+                        keys[part]["t"].append(last); keys[part]["r"].append([0, 0, 0, 1]); keys[part]["s"].append([0, 0, 0])
+                    continue
+                r = float(box["r"]) * .01
+                if box["shape"] == "capsule":
+                    a, b = ue_point_to_gltf(box["a"]), ue_point_to_gltf(box["b"])
+                else:
+                    a = b = ue_point_to_gltf(box["c"])
+                last = a
+                d = [b[k] - a[k] for k in range(3)]
+                length = math.sqrt(sum(v * v for v in d))
+                keys["A"]["t"].append(a); keys["A"]["r"].append([0, 0, 0, 1]); keys["A"]["s"].append([r, r, r])
+                if length > 1e-6:
+                    keys["B"]["t"].append(b); keys["B"]["r"].append([0, 0, 0, 1]); keys["B"]["s"].append([r, r, r])
+                    keys["body"]["t"].append([(a[k] + b[k]) / 2 for k in range(3)])
+                    keys["body"]["r"].append(_quat_y_to([v / length for v in d]))
+                    keys["body"]["s"].append([r, length / 2, r])
+                else:
+                    for part in ("B", "body"):
+                        keys[part]["t"].append(a); keys[part]["r"].append([0, 0, 0, 1]); keys[part]["s"].append([0, 0, 0])
+            for part, node in nodes.items():
+                add_channel(node, "translation", keys[part]["t"], "STEP", "VEC3")
+                add_channel(node, "rotation", keys[part]["r"], "STEP", "VEC4")
+                add_channel(node, "scale", keys[part]["s"], "STEP", "VEC3")
+        animations.append({"name": variant, "channels": channels, "samplers": samplers_out})
+
+    data = build.binary()
+    doc["buffers"] = [{"byteLength": len(data)}]
+    doc["asset"] = {"version": "2.0", "generator": "rivals2_move_boxes.py", "extras": extras or {}}
+    text = json.dumps(doc, separators=(",", ":")).encode()
+    text += b" " * ((-len(text)) % 4)
+    path.write_bytes(struct.pack("<III", 0x46546C67, 2, 28 + len(text) + len(data))
+                     + struct.pack("<I4s", len(text), b"JSON") + text
+                     + struct.pack("<I4s", len(data), b"BIN\0") + data)
+    return path
+
+
 @functools.lru_cache(maxsize=None)
 def file_digest(path_string):
     """Content hash of an input file. Re-exporting an unchanged pak writes
@@ -2114,7 +2447,7 @@ def file_digest(path_string):
 
 # render_settings.json sections that don't change how a frame looks; edits
 # to them (or to "_" note keys) mustn't trigger a full re-render.
-SETTINGS_NOT_RENDERED = {"remote", "pipeline"}
+SETTINGS_NOT_RENDERED = {"remote", "pipeline", "glb"}  # glb: legacy key, now unused
 
 
 @functools.lru_cache(maxsize=1)
@@ -2205,7 +2538,7 @@ def export_variant(attack, name, variant, animation, ref_local, parents, indices
     why = changed_inputs(move_dir, inputs) if changed_only else ["full render"]
     if why is None:
         previous = json.loads((move_dir / "render_inputs.json").read_text(encoding="utf-8"))
-        return move_dir, int(previous.get("frames", 0)), None
+        return move_dir, int(previous.get("frames", 0)), None, None
     articles = []
     frames = move_frames(attack, animation, ref_local, parents, indices, character_mesh, articles)
     camera = camera_for_frames(frames, camera_rotation)
@@ -2234,18 +2567,135 @@ def export_variant(attack, name, variant, animation, ref_local, parents, indices
             "camera": camera,
             "hurtbox_asset": str(PHYSICS.relative_to(ROOT)) if PHYSICS else None,
             "character_data_asset": str(CHARACTER_DATA.relative_to(ROOT)) if CHARACTER_DATA else None,
-            "frames": [{key: value for key, value in frame.items() if key != "character_mesh"}
+            "frames": [{key: value for key, value in frame.items() if key not in ("character_mesh", "local_pose")}
                        for frame in frames]}
     (move_dir / "boxes.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     (move_dir / "render_inputs.json").write_text(
         json.dumps({"frames": len(frames), "inputs": inputs}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return move_dir, len(frames), why
+    return move_dir, len(frames), why, frames
+
+
+def discover(character):
+    """A character's inputs: (folder, Attacks folder, physics asset, skeleton,
+    attack JSONs, character data), or None without attacks or a skeleton."""
+    char_dir = CHARACTERS_ROOT / character
+    attacks_dir = char_dir / "Attacks"
+    attack_paths = attack_files(attacks_dir)
+    animation_dir = char_dir / "Animation"
+    skeletons = sorted(animation_dir.glob("*Skeleton.json"))
+    if not attack_paths or not skeletons:
+        return None
+    # Prefer CD_<Folder>.json (Gouie also has CD_BigGouie.json).
+    character_data = char_dir / f"CD_{character}.json"
+    if not character_data.is_file():
+        character_data = next(iter(sorted(char_dir.glob("CD_*.json"))), None)
+    # The character data asset names the hurtbox physics asset directly.
+    physics_ref = (load_character_data(str(character_data)) if character_data else {}
+                   ).get("HurtboxesPhysicsAsset", {}) or {}
+    named = physics_ref.get("ObjectPath", "").rsplit(".", 1)[0]
+    physics_path = ROOT / f"{named}.json" if named else None
+    if not physics_path or not physics_path.is_file():
+        # Fallback: the HB_*.json whose name matches the attack prefix
+        # (e.g. ATT_Lox_* -> HB_Lox); accessory physics files are ignored.
+        attack_prefix = attack_paths[0].stem.removeprefix("ATT_").split("_")[0].casefold()
+        physics = list(char_dir.glob("HB_*.json"))
+        physics.sort(key=lambda p: (not p.stem.removeprefix("HB_").casefold().startswith(attack_prefix),
+                                   len(p.stem), p.name))
+        physics_path = physics[0] if physics else None
+    return (char_dir, attacks_dir, physics_path, skeletons[0], attack_paths,
+            character_data)
+
+
+
+def attack_glb_digest(attack, name, variants, character_mesh):
+    """Fingerprint of everything an attack's GLB is built from (the same
+    inputs as its renders, for every variant)."""
+    combined = {}
+    for variant, animation in variants:
+        combined.update({f"{variant}:{k}": v for k, v in
+                         move_inputs(attack, name, animation, character_mesh, {"glb": variant}).items()})
+    return hashlib.sha1(json.dumps(combined, sort_keys=True).encode()).hexdigest()
+
+
+def glb_inputs_digest(path):
+    """The fingerprint stored in an attack GLB (asset.extras.inputs), or None."""
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(20)
+            length = struct.unpack_from("<I", header, 12)[0]
+            doc = json.loads(handle.read(length))
+        return ((doc.get("asset") or {}).get("extras") or {}).get("inputs")
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def build_attack_glbs(characters, move=None, force=False):
+    """Write Attacks/ATT_<Char>_<Move>.glb beside each attack's JSON: the
+    default skin animated per variant, with every hitbox and hurtbox.
+    Skips GLBs whose stored input fingerprint still matches unless force.
+    Prints PROGRESS lines and a "[glbs] wrote N, skipped M existing, of T"
+    summary in the exporter's format. Returns the number of failures."""
+    global CHAR, ATTACKS, PHYSICS, SKELETON, CHARACTER_DATA
+    jobs = []
+    for character in characters:
+        found = discover(character)
+        if not found:
+            continue
+        paths = found[4]
+        if move:
+            paths = [p for p in paths if p.stem.casefold() == move.casefold()]
+        jobs.append((character, found, paths))
+    total = sum(len(paths) for _, _, paths in jobs)
+    written = skipped = failed = done = 0
+    for character, found, paths in jobs:
+        CHAR, ATTACKS, PHYSICS, SKELETON, _, CHARACTER_DATA = found
+        glbs = sorted((CHAR / "Skins/Default").glob("SK_*_Default.glb"))
+        if not glbs:
+            print(f"{character}: no Skins/Default/SK_*_Default.glb; attack GLBs skipped")
+            done += len(paths)
+            skipped += len(paths)
+            continue
+        _, indices, ref_local, parents = read_skeleton()
+        try:
+            mesh = GLBCharacter(glbs[0], indices, skin_textures=True)
+        except (OSError, ValueError, KeyError, IndexError) as exc:
+            print(f"{character}: can't load {glbs[0].name}: {exc}; attack GLBs skipped")
+            done += len(paths)
+            failed += len(paths)
+            continue
+        for path in paths:
+            done += 1
+            print(f"PROGRESS glbs build {done} {total}", flush=True)
+            attack = load_attack(path)
+            if not attack:
+                skipped += 1
+                continue
+            variants = [(variant, animation) for variant, _, animation
+                        in list_animation_variants(attack.get("Properties", {}))]
+            target = path.with_suffix(".glb")
+            digest = attack_glb_digest(attack, path.stem, variants, mesh)
+            if not force and target.is_file() and glb_inputs_digest(target) == digest:
+                skipped += 1
+                continue
+            try:
+                filled = [(variant, move_frames(attack, animation, ref_local, parents, indices, mesh, []))
+                          for variant, animation in variants]
+                write_attack_glb(target, mesh, indices, filled, extras={"inputs": digest})
+                written += 1
+                print(f"{target.relative_to(ROOT)}: GLB with {len(filled)} animation(s)", flush=True)
+            except Exception as exc:  # one broken attack mustn't stop the rest
+                failed += 1
+                print(f"{path.stem}: GLB failed: {exc}", flush=True)
+    print(f"[glbs] wrote {written}, skipped {skipped} existing, of {total}")
+    if failed:
+        print(f"{failed} failures:")
+    return failed
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--character", default="Loxodont",
-                        help="character folder name (default: Loxodont)")
+    parser.add_argument("--character", action="append", default=[],
+                        help="character folder name (repeatable; default: Loxodont)")
     parser.add_argument("--all", action="store_true", dest="all_characters",
                         help="process every character folder with attack and skeleton data")
     parser.add_argument("--move", help="one attack asset basename, e.g. ATT_Lox_Bair (default: all)")
@@ -2272,39 +2722,21 @@ def main():
                              "the depth axis)")
     parser.add_argument("--out", type=Path,
                         help="output folder (default: Rivals2/HitboxFrames/<character>)")
+    parser.add_argument("--attack-glbs", action="store_true",
+                        help="instead of frames, write Attacks/ATT_<Char>_<Move>.glb beside each attack JSON "
+                             "(model, animation per variant, hitboxes and hurtboxes); the exporter's glbs step")
+    parser.add_argument("--force", action="store_true",
+                        help="with --attack-glbs: rebuild even GLBs whose inputs haven't changed")
     args = parser.parse_args()
+    if args.attack_glbs:
+        characters = (sorted(p.name for p in CHARACTERS_ROOT.iterdir() if p.is_dir())
+                      if args.all_characters else args.character or ["Loxodont"])
+        raise SystemExit(3 if build_attack_glbs(characters, args.move, args.force) else 0)
     show_character = args.show_character or args.skin_textures
     global CHAR, ATTACKS, PHYSICS, SKELETON, CHARACTER_DATA
 
-    def discover(character):
-        char_dir = CHARACTERS_ROOT / character
-        attacks_dir = char_dir / "Attacks"
-        attack_paths = sorted(attacks_dir.glob("ATT_*.json"))
-        animation_dir = char_dir / "Animation"
-        skeletons = sorted(animation_dir.glob("*Skeleton.json"))
-        if not attack_paths or not skeletons:
-            return None
-        # Prefer CD_<Folder>.json (Gouie also has CD_BigGouie.json).
-        character_data = char_dir / f"CD_{character}.json"
-        if not character_data.is_file():
-            character_data = next(iter(sorted(char_dir.glob("CD_*.json"))), None)
-        # The character data asset names the hurtbox physics asset directly.
-        physics_ref = (load_character_data(str(character_data)) if character_data else {}
-                       ).get("HurtboxesPhysicsAsset", {}) or {}
-        named = physics_ref.get("ObjectPath", "").rsplit(".", 1)[0]
-        physics_path = ROOT / f"{named}.json" if named else None
-        if not physics_path or not physics_path.is_file():
-            # Fallback: the HB_*.json whose name matches the attack prefix
-            # (e.g. ATT_Lox_* -> HB_Lox); accessory physics files are ignored.
-            attack_prefix = attack_paths[0].stem.removeprefix("ATT_").split("_")[0].casefold()
-            physics = list(char_dir.glob("HB_*.json"))
-            physics.sort(key=lambda p: (not p.stem.removeprefix("HB_").casefold().startswith(attack_prefix),
-                                       len(p.stem), p.name))
-            physics_path = physics[0] if physics else None
-        return (char_dir, attacks_dir, physics_path, skeletons[0], attack_paths,
-                character_data)
-
-    characters = sorted(p.name for p in CHARACTERS_ROOT.iterdir() if p.is_dir()) if args.all_characters else [args.character]
+    characters = sorted(p.name for p in CHARACTERS_ROOT.iterdir() if p.is_dir()) if args.all_characters else args.character or ["Loxodont"]
+    several = args.all_characters or len(characters) > 1
     overall_moves = overall_frames = 0
     for character in characters:
         found = discover(character)
@@ -2315,7 +2747,7 @@ def main():
             raise SystemExit(f"Could not find attack JSONs and a skeleton under {CHARACTERS_ROOT / character}")
         CHAR, ATTACKS, PHYSICS, SKELETON, paths, CHARACTER_DATA = found
         default_out = ROOT / "Rivals2/HitboxFrames"
-        out_dir = (args.out / character if args.all_characters else args.out) if args.out else default_out / character
+        out_dir = (args.out / character if several else args.out) if args.out else default_out / character
         if args.move:
             paths = [p for p in paths if p.stem.casefold() == args.move.casefold()]
             if not paths:
@@ -2356,11 +2788,11 @@ def main():
                     needed_ueanim.add(anim_name + ".ueanim")
                     if not animation or animation.suffix.lower() != ".ueanim":
                         missing_ueanim.add(anim_name + ".ueanim")
-                move_dir, count, why = export_variant(attack, path.stem, variant, animation,
-                                                      ref_local, parents, indices, out_dir,
-                                                      args.show_skeleton, show_character,
-                                                      character_mesh, args.camera_rotation,
-                                                      args.changed_only)
+                move_dir, count, why, _ = export_variant(attack, path.stem, variant, animation,
+                                                              ref_local, parents, indices, out_dir,
+                                                              args.show_skeleton, show_character,
+                                                              character_mesh, args.camera_rotation,
+                                                              args.changed_only)
                 produced.add(move_dir.name)
                 try:
                     display_path = move_dir.relative_to(ROOT)

@@ -121,7 +121,7 @@
   },
 
   "remote": {
-    "host": "smackers",
+    "host": "your-cool-render-host",
     "dir": "~/projects/rivals2-render",
     "python": "/opt/homebrew/bin/python3",
     "jobs": null,

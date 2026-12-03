@@ -49,7 +49,7 @@ DATA = "Rivals2/Content/Characters"
 FRAMES = "Rivals2/HitboxFrames"
 GIFS = "Rivals2/GIFs"
 REPORTS = "Rivals2/PipelineReports"
-DEFAULTS = {"host": "smackers", "dir": "~/projects/rivals2-render",
+DEFAULTS = {"host": "your-cool-render-host", "dir": "~/projects/rivals2-render",
             "python": "/opt/homebrew/bin/python3", "jobs": None}
 
 
@@ -135,7 +135,9 @@ def main():
     if subprocess.run(["rsync", "-a", "-e", "ssh", *code_files, f"{target}/"]).returncode != 0:
         raise SystemExit("rsync of the scripts failed")
     print("  (only files that differ from the remote copy are sent; the first push sends everything)")
-    rsync(f"{ROOT / DATA}/", f"{target}/{DATA}/", delete=True,
+    # Attack GLBs (Attacks/ATT_*.glb, from the exporter's glbs step) aren't
+    # needed to render frames; excluded files are also kept safe from --delete.
+    rsync(f"{ROOT / DATA}/", f"{target}/{DATA}/", delete=True, excludes=("ATT_*.glb",),
           label=f"exported data, {folder_size(ROOT / DATA)}")
     if not args.no_push_frames and (ROOT / FRAMES).is_dir():
         # The remote frames mirror this machine's, so its fingerprints

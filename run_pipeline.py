@@ -359,7 +359,7 @@ def renderable_characters():
     if not CHARACTERS.is_dir():
         return []
     return sorted(p.name for p in CHARACTERS.iterdir()
-                  if p.is_dir() and any((p / "Attacks").glob("ATT_*.json"))
+                  if p.is_dir() and exporter.attack_files(p / "Attacks")
                   and any((p / "Animation").glob("*Skeleton.json")))
 
 
@@ -371,7 +371,7 @@ def skipped_moves(character, patterns):
     """Attack assets the render step skips for a character, with the pattern
     that matched each, for the report."""
     rows = []
-    for path in sorted((CHARACTERS / character / "Attacks").glob("ATT_*.json")):
+    for path in exporter.attack_files(CHARACTERS / character / "Attacks"):
         pattern = next((p for p in patterns if re.search(p, path.stem, re.IGNORECASE)), None)
         if pattern:
             rows.append({"move": path.stem, "pattern": pattern, "variants": count_move_variants_for(path)})
@@ -384,7 +384,7 @@ def count_move_variants_for(path):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0
-    attack = next((e for e in data if str(e.get("Type", "")).startswith("ATT_")), None)
+    attack = exporter.attack_export(data)
     if not attack:
         return 0
     props = attack.get("Properties", {}) or {}
@@ -402,7 +402,7 @@ def count_move_variants(character, skips=()):
     Attack assets matching a --skip pattern are left out, as the renderer does.
     """
     return sum(count_move_variants_for(path)
-               for path in sorted((CHARACTERS / character / "Attacks").glob("ATT_*.json"))
+               for path in exporter.attack_files(CHARACTERS / character / "Attacks")
                if not skipped(path.stem, skips))
 
 
@@ -438,7 +438,7 @@ EXPORT_FAILURES = re.compile(r"^(\d+) failures:")
 MOUNTED = re.compile(r"^Mounted (\d+) files")
 PHASES = {"write": ("packages", "writing json"), "decompile": ("packages", "decompiling Blueprints"),
           "load": ("packages", "reading packages"),
-          "export": ("objects", "converting")}
+          "export": ("objects", "converting"), "build": ("attacks", "building attack GLBs")}
 
 
 def step_usmap(args, report, logs):
@@ -468,7 +468,9 @@ def step_export(args, report, logs):
                    "--usmap", args.usmap or exporter.default_usmap()]
         for character in args.character:
             command += ["--character", character]
-        if not args.keep_existing:
+        # Python-side steps (glbs) rebuild by fingerprint; --overwrite would
+        # force every attack GLB to be rebuilt on every run.
+        if not args.keep_existing and kind not in exporter.PYTHON_STEPS:
             command.append("--overwrite")
         if args.all_skins:
             command.append("--all-skins")

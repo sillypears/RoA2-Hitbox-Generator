@@ -14,6 +14,11 @@ Three commands:
              meshes    Skins/Default/**/SK_* (character + article meshes) -> .glb (+ materials/textures)
              textures  every texture in the character folders plus
                        Shared/ and DefaultMasks/ -> .png (curve atlases .hdr)
+             glbs      Attacks/ATT_<Char>_<Move>.glb beside each attack JSON,
+                       built from the exported files by rivals2_move_boxes.py:
+                       the default skin animated per variant (Grounded/
+                       Aerial, 60 fps) with every hitbox and hurtbox. Rebuilt
+                       only when its inputs changed (--overwrite: always).
            --include-stages decompiles Blueprints beneath
            Rivals2/Content/Maps/GameplayLevels/ to pseudo-C++ .cpp files.
            Only the default skin is exported: packages under any other
@@ -84,7 +89,10 @@ CUE4PARSE_URL = "https://github.com/FabianFG/CUE4Parse.git"
 # Commit the exporter was written against (2026-11-23). Newer commits may
 # change CUE4Parse's API; pass --ref to try one.
 CUE4PARSE_REF = "5bc69da12e83de97d811962a69f90ce3c5904737"
-STEPS = ("json", "anims", "meshes", "textures", "code")
+STEPS = ("json", "anims", "meshes", "textures", "code", "glbs")
+# Steps done by rivals2_move_boxes.py from the exported files, not by the
+# C# exporter: glbs writes Attacks/ATT_<Char>_<Move>.glb per attack.
+PYTHON_STEPS = ("glbs",)
 
 
 def run(command, **kwargs):
@@ -361,7 +369,39 @@ def cmd_setup(args):
 
 
 # -------------------------------------------------------------------- export
+def project_python():
+    """The project venv's Python (numpy, Pillow), else this interpreter."""
+    venv = ROOT / (".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python")
+    return venv if venv.is_file() else Path(sys.executable)
+
+
+def export_attack_glbs(args):
+    """The glbs step: ATT_<Char>_<Move>.glb beside each attack JSON, built by
+    rivals2_move_boxes.py from the exported data (model, animations,
+    hitboxes, hurtboxes). Only GLBs whose inputs changed are rebuilt, unless
+    --overwrite. Returns 0, or 3 when some failed (like the C# steps)."""
+    command = [project_python(), ROOT / "rivals2_move_boxes.py", "--attack-glbs"]
+    command += [part for name in args.character for part in ("--character", name)] or ["--all"]
+    if args.overwrite:
+        command.append("--force")
+    if args.out.resolve() != ROOT:
+        print("[glbs] skipped: attack GLBs are built in the project's own Rivals2/Content tree "
+              "(--out points elsewhere)", file=sys.stderr)
+        return 0
+    return subprocess.run([str(part) for part in command]).returncode
+
+
 def cmd_export(args):
+    native_steps = [step for step in args.steps if step not in PYTHON_STEPS]
+    if not native_steps:  # only Python-side steps: no game files needed
+        if args.list:
+            print("[glbs] one ATT_<Char>_<Move>.glb per attack asset with a default skin mesh")
+            return 0
+        code = export_attack_glbs(args)
+        if not args.no_check:
+            print()
+            cmd_check(args)
+        return code
     require("dotnet", "Install the .NET 10 SDK and run the setup command first.")
     if not TOOL_DLL.is_file():
         raise SystemExit(f"{TOOL_DLL.relative_to(ROOT)} not found; run: python {Path(__file__).name} setup")
@@ -372,7 +412,7 @@ def cmd_export(args):
         raise SystemExit(f"usmap file not found: {args.usmap}")
     print(f"Mappings: {args.usmap.name}", file=sys.stderr)
     command = ["dotnet", TOOL_DLL, "--pak", pak.resolve(), "--usmap", args.usmap.resolve(),
-               "--game", args.game, "--out", args.out.resolve(), "--steps", ",".join(args.steps)]
+               "--game", args.game, "--out", args.out.resolve(), "--steps", ",".join(native_steps)]
     for character in args.character:
         command += ["--character", character]
     if args.include_stages:
@@ -394,20 +434,46 @@ def cmd_export(args):
         return result.returncode
     if result.returncode not in (0, 3):  # 3 = finished with some per-file failures
         raise SystemExit(f"exporter failed with exit code {result.returncode}")
+    code = result.returncode
+    if "glbs" in args.steps:
+        glb_code = export_attack_glbs(args)
+        if glb_code not in (0, 3):
+            raise SystemExit(f"attack GLB step failed with exit code {glb_code}")
+        code = max(code, glb_code)
     if not args.no_check:
         print()
         cmd_check(args)
-    return result.returncode
+    return code
 
 
 # --------------------------------------------------------------------- check
+def attack_export(data):
+    """The ATT_ export in an exported attack JSON, or None. Other JSON in an
+    Attacks folder (e.g. another tool's ATT_*_meta.json, a dict) isn't one."""
+    if not isinstance(data, list):
+        return None
+    return next((e for e in data if isinstance(e, dict) and str(e.get("Type", "")).startswith("ATT_")), None)
+
+
+def attack_files(folder):
+    """ATT_*.json files in an Attacks folder that really hold an attack."""
+    found = []
+    for path in sorted(Path(folder).glob("ATT_*.json")):
+        try:
+            if attack_export(json.loads(path.read_text(encoding="utf-8"))) is not None:
+                found.append(path)
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def attack_animation_names(attack_path):
     """Animation basenames an attack asset references (Grounded/Aerial)."""
     try:
         data = json.loads(attack_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    attack = next((e for e in data if str(e.get("Type", "")).startswith("ATT_")), None)
+    attack = attack_export(data)
     if attack is None or "Properties" not in attack:
         return None
     names = []
@@ -419,7 +485,7 @@ def attack_animation_names(attack_path):
 
 
 def check_character(char_dir):
-    attacks = sorted((char_dir / "Attacks").glob("ATT_*.json"))
+    attacks = attack_files(char_dir / "Attacks")
     skeletons = sorted((char_dir / "Animation").glob("*Skeleton.json"))
     if not attacks:
         return None  # not a playable character folder (Shared, Orby, ...)
