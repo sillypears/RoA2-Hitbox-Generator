@@ -229,6 +229,7 @@ Rivals2/*
 Rivals2*.zip
 Rivals2*.pak
 *.json
+*.usmap
 
 # Hand-edited config, not exported game data:
 !article_rules.json
